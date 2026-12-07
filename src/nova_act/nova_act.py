@@ -269,6 +269,11 @@ class NovaAct:
                 reference without sending to the backend. Prompts use placeholders
                 (e.g. ``{{password}}``) and real values are substituted by the actuator
                 at type-time. See ``Secrets`` for details.
+            retry_config: RetryConfig, optional
+                Enable dispatcher-level retry of a failed step (``InvokeActStep``). When set, a
+                retryable step error is re-sent per this policy (attempts, backoff, jitter, and a
+                server-requested ``Retry-After`` wait). When unset, step retry is off and behavior
+                is unchanged. See ``RetryConfig`` for details.
         security_options: SecurityOptions, optional
             Set of security-related parameters that overwrite default agent behavior
             allowed_file_open_paths: list[str]
@@ -514,6 +519,7 @@ class NovaAct:
             tools=self._client_tools,
             actuator=self._actuator,
             state_guardrail=state_guardrail,
+            retry_config=preview.get("retry_config") if preview else None,
         )
 
 

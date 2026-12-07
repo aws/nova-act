@@ -13,7 +13,9 @@
 # limitations under the License.
 """CodeBuild-based image builder for remote ARM64 Docker builds."""
 
+import hashlib
 import logging
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -39,12 +41,14 @@ BUILDSPEC = """\
 version: 0.2
 phases:
   pre_build:
+    on-failure: ABORT
     commands:
       - echo Logging in to Amazon ECR...
       - >-
         aws ecr get-login-password --region $AWS_DEFAULT_REGION |
         docker login --username AWS --password-stdin $ECR_REGISTRY
   build:
+    on-failure: ABORT
     commands:
       - echo Building Docker image...
       - docker build --platform linux/arm64 -t $IMAGE_TAG .
@@ -87,8 +91,8 @@ class CodeBuildImageBuilder(ImageBuilder):
         finally:
             shutil.rmtree(zip_path.parent, ignore_errors=True)
 
-        # 2. Ensure CodeBuild project
-        project_name = f"{CODEBUILD_PROJECT_PREFIX}-{self.region}"
+        # 2. Ensure CodeBuild project (one per WorkflowDefinition, per region; see _project_name)
+        project_name = self._project_name(agent_name)
         self._ensure_codebuild_project(project_name)
 
         # 3. Start build with env vars
@@ -115,6 +119,22 @@ class CodeBuildImageBuilder(ImageBuilder):
         logger.info(f"Created build context archive: {zip_path}")
         return zip_path
 
+    def _project_name(self, agent_name: str) -> str:
+        """CodeBuild project name, one per WorkflowDefinition per region: `<prefix>-<workflow>-<hash>-<region>`.
+
+        `agent_name` is the WorkflowDefinition name (the deploy `--name`), so each definition gets its own
+        project and every redeploy of that definition reuses it. Each project's service role therefore belongs
+        to one workflow; if a redeploy uses a different execution role, the project is updated to that role.
+
+        CodeBuild names allow `[A-Za-z0-9][A-Za-z0-9-_]{1,254}`, so the name is slugged and bounded. A short
+        hash of the original name is appended so names that slug the same (for example `a b` and `a-b`) still
+        map to different projects; the result is deterministic (reused across redeploys) and still matches the
+        `nova-act-build-*` IAM scope.
+        """
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", agent_name).strip("-")[:48] or "default"
+        digest = hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:8]
+        return f"{CODEBUILD_PROJECT_PREFIX}-{slug}-{digest}-{self.region}"
+
     def _ensure_codebuild_project(self, project_name: str) -> None:
         """Create CodeBuild project if it doesn't exist, or reconcile config if stale."""
         existing = self.codebuild_client.get_project(project_name)
@@ -135,6 +155,11 @@ class CodeBuildImageBuilder(ImageBuilder):
             existing_env = existing.get("environment", {})
             if any(existing_env.get(k) != v for k, v in expected_env.items()):
                 update_kwargs["environment"] = expected_env
+
+            # Reconcile the buildspec. Projects are long-lived (one per workflow, reused on every redeploy), so a
+            # project created with an older buildspec would otherwise keep it, for example without on-failure: ABORT.
+            if existing.get("source", {}).get("buildspec") != BUILDSPEC:
+                update_kwargs["buildspec"] = BUILDSPEC
 
             if update_kwargs:
                 logger.info(f"Reconciling CodeBuild project config ({', '.join(update_kwargs)}): {project_name}")
