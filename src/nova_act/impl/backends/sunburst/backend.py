@@ -15,11 +15,29 @@ from typing_extensions import Final
 
 from nova_act.impl.backends.burst.backend import BurstBackend
 from nova_act.impl.backends.sunburst.client import SunburstClient
+from nova_act.impl.step_retry import StepRetryVerdict, classify_step_error, response_body_reason
+from nova_act.types.act_errors import ActInternalServerError
 
 DEFAULT_WORKFLOW_DEFN_NAME: Final[str] = "default"
 
+# The API reports a failure in one of its own upstream dependencies as a 500 with this reason. It can stand for a
+# throttle, a quota or an outage upstream that a re-send cannot fix quickly, so it is not retried. The backend maps
+# upstream access-denied, conflict, quota-exceeded, throttling, internal-server and transport failures to this body.
+_DEPENDENCY_FAILURE_REASON: Final[str] = "DEPENDENCY_EXCEPTION"
 
 
+def classify_sunburst_step_error(error: Exception) -> StepRetryVerdict:
+    """Classify a step error raised through the Sunburst error translator.
+
+    Args:
+        error: The exception raised by the step call.
+
+    Returns:
+        Never retry for a 500 whose body reason is a dependency failure; otherwise the shared-rule verdict.
+    """
+    if isinstance(error, ActInternalServerError) and response_body_reason(error) == _DEPENDENCY_FAILURE_REASON:
+        return StepRetryVerdict(retryable=False, reason="never:dependency_exception")
+    return classify_step_error(error)
 
 
 class SunburstBackend(BurstBackend[SunburstClient]):
@@ -34,6 +52,8 @@ class SunburstBackend(BurstBackend[SunburstClient]):
         )
         super().__init__()
 
+    def classify_step_error(self, error: Exception) -> StepRetryVerdict:
+        return classify_sunburst_step_error(error)
 
     def get_auth_warning_message_for_backend(self, message: str) -> str:
         return self._client.get_auth_warning_message(message)

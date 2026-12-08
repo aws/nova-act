@@ -28,6 +28,8 @@ from nova_act.impl.backends.burst.types import (
     CreateSessionResponse,
     CreateWorkflowRunRequest,
     CreateWorkflowRunResponse,
+    GetWorkflowRunRequest,
+    GetWorkflowRunResponse,
     InvokeActStepRequest,
     InvokeActStepResponse,
     UpdateActRequest,
@@ -132,6 +134,15 @@ class StarburstClient(BurstClient):
             params = request.model_dump(by_alias=True, exclude_none=True)
             response = self._nova_act_client.create_workflow_run(**params)
             return CreateWorkflowRunResponse.model_validate(response)
+        except ClientError as e:
+            raise type(self)._translate_client_error(e)
+
+    def get_workflow_run(self, request: GetWorkflowRunRequest) -> GetWorkflowRunResponse:
+        """Get a workflow run with type-safe request/response."""
+        try:
+            params = request.model_dump(by_alias=True, exclude_none=True)
+            response = self._nova_act_client.get_workflow_run(**params)
+            return GetWorkflowRunResponse.model_validate(response)
         except ClientError as e:
             raise type(self)._translate_client_error(e)
 

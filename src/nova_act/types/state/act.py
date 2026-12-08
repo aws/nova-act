@@ -67,6 +67,9 @@ class Act:
 
     # rest of fields are mutable
     end_time: float | None = field(factory=lambda: None, init=False)
+    # Absolute wall-clock deadline for the act (start + timeout), set by the dispatcher so the
+    # step-retry loop can clamp each backoff to the time remaining.
+    deadline: float | None = field(factory=lambda: None, init=False)
     _steps: list[StepWithProgram] = field(factory=list, init=False)
     _result: ActGetResult | None = field(factory=lambda: None, init=False)
 

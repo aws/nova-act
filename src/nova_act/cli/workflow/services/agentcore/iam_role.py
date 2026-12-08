@@ -269,6 +269,25 @@ class AgentCoreRoleCreator:
             },
             "NovaActPolicy": {
                 "Version": "2012-10-17",
-                "Statement": [{"Effect": "Allow", "Action": ["nova-act:*"], "Resource": ["*"]}],
+                "Statement": [
+                    {
+                        # The nova-act data-plane calls an agent runtime makes: create, read and update runs,
+                        # read the workflow definition, create sessions and acts, and invoke act steps. Scoped to nova-act resources in
+                        # this account and region.
+                        "Effect": "Allow",
+                        "Action": [
+                            "nova-act:CreateWorkflowRun",
+                            "nova-act:GetWorkflowRun",
+                            "nova-act:UpdateWorkflowRun",
+                            "nova-act:ListWorkflowRuns",
+                            "nova-act:GetWorkflowDefinition",
+                            "nova-act:CreateSession",
+                            "nova-act:CreateAct",
+                            "nova-act:UpdateAct",
+                            "nova-act:InvokeActStep",
+                        ],
+                        "Resource": f"arn:aws:nova-act:{self.region}:{self.account_id}:*",
+                    },
+                ],
             },
         }

@@ -17,4 +17,10 @@ ActStatus: TypeAlias = Literal[
     "RUNNING", "PENDING_CLIENT_ACTION", "PENDING_HUMAN_ACTION", "SUCCEEDED", "FAILED", "TIMED_OUT"
 ]
 
-WorkflowRunStatus: TypeAlias = Literal["RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "DELETING"]
+WorkflowRunStatus: TypeAlias = Literal[
+    "RUNNING",
+    "SUCCEEDED",
+    "FAILED",
+    "TIMED_OUT",
+    "DELETING",
+]

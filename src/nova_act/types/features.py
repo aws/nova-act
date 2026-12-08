@@ -14,6 +14,7 @@
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 from typing_extensions import TypedDict
 
+from nova_act.types.retry import RetryConfig
 from nova_act.types.secrets import Secrets
 from nova_act.util.logging import setup_logging
 from nova_act.util.path_validator import validate_allowed_paths
@@ -88,3 +89,10 @@ class PreviewFeatures(TypedDict, total=False):
     never reach the backend.
     """
 
+    retry_config: RetryConfig
+    """Enable dispatcher-level retry of a failed step (``InvokeActStep``).
+
+    When set, a retryable step error is re-sent per this ``RetryConfig`` policy
+    (attempts, backoff, jitter, ``Retry-After``). When unset, step retry is off
+    and behavior is unchanged.
+    """

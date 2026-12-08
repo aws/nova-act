@@ -166,6 +166,7 @@ If a browser launch still reports a missing shared library, install the package 
 export NOVA_ACT_BROWSER_ARGS="--no-sandbox --disable-dev-shm-usage --disable-gpu --single-process"
 ```
 
+
 ## Quick Start
 
 _Note: The first time you run NovaAct, it may take 1 to 2 minutes to start. This is because NovaAct needs to [install Playwright modules](https://playwright.dev/python/docs/browsers#install-browsers). Subsequent runs will only take a few seconds to start. This functionality can be toggled off by setting the `NOVA_ACT_SKIP_PLAYWRIGHT_INSTALL` environment variable._
@@ -948,6 +949,8 @@ The filepath parameters support the following formats:
 - `["/home/nova-act/shared/file.txt"]` - Allow a specific filepath
 - `["*"]` - Enable for all paths
 - `[]` - Disable the feature (Default)
+
+**Symlinks.** These patterns are matched against the real path after resolving symbolic links. A symlink inside an allowed directory whose resolved target falls outside the matched pattern is rejected, so a pre-existing symlink cannot be used to reach a file you did not allow (for example, with `["/dir/*.txt"]` a symlink `a.txt` that points to `secret.key` is blocked). The one exception is allowlisting an **exact file path that is itself a symlink**: it is followed to its target, because naming that exact path treats the symlink as the file you intend to allow.
 
 ### State Guardrails
 

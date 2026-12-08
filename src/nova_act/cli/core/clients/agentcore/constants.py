@@ -30,8 +30,9 @@ RUNTIME_NOT_FOUND_ERROR = "Runtime not found"
 LOG_GROUP_PREFIX = "/aws/bedrock-agentcore/runtimes/"
 OTEL_LOG_SUFFIX = "/runtime-logs"
 
-# Network configuration
+# Network configuration (AgentCore networkMode API values)
 PUBLIC_NETWORK_MODE = "PUBLIC"
+VPC_NETWORK_MODE = "VPC"
 DEFAULT_ENDPOINT_NAME = "DEFAULT"
 
 # Agent naming

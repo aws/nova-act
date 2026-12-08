@@ -18,11 +18,12 @@ invoke_agent_runtime calls, handling different content types according to AWS sp
 """
 
 import json
+from collections.abc import Mapping
 
 from botocore.response import StreamingBody
 
 
-def parse_invoke_response(response: dict[str, str | StreamingBody]) -> dict[str, str]:
+def parse_invoke_response(response: Mapping[str, object]) -> dict[str, str]:
     """Parse invoke_agent_runtime response handling StreamingBody properly.
 
     Args:
@@ -46,9 +47,9 @@ def parse_invoke_response(response: dict[str, str | StreamingBody]) -> dict[str,
     return {"response": parsed_content}
 
 
-def _is_valid_response(response: dict[str, str | StreamingBody] | str | None) -> bool:
+def _is_valid_response(response: object) -> bool:
     """Validate response is a dictionary."""
-    return isinstance(response, dict)
+    return isinstance(response, Mapping)
 
 
 def _handle_streaming_body(streaming_body: StreamingBody, content_type: str) -> str:

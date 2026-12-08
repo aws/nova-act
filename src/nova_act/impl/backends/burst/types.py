@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -252,6 +253,35 @@ class CreateWorkflowRunResponse(BaseModel):
     model_config = ConfigDict(validate_by_alias=True, validate_by_name=True)
 
     status: WorkflowRunStatus
+    workflow_run_id: str = CommonField.WORKFLOW_RUN_ID
+
+
+class GetWorkflowRunRequest(BaseModel):
+    """Request for getting a workflow run.
+
+    """
+
+    model_config = ConfigDict(validate_by_alias=True, validate_by_name=True)
+
+    workflow_definition_name: str = CommonField.WORKFLOW_DEFINITION_NAME
+    workflow_run_id: str = CommonField.WORKFLOW_RUN_ID
+
+
+class GetWorkflowRunResponse(BaseModel):
+    """Response from getting a workflow run.
+
+
+    started_at is None until the run starts.
+    """
+
+    model_config = ConfigDict(validate_by_alias=True, validate_by_name=True)
+
+    ended_at: datetime | None = Field(None, alias="endedAt")
+    log_group_name: str | None = Field(None, alias="logGroupName")
+    model_id: str | None = Field(None, alias="modelId")
+    started_at: datetime | None = Field(None, alias="startedAt")
+    status: WorkflowRunStatus
+    workflow_run_arn: str | None = Field(None, alias="workflowRunArn")
     workflow_run_id: str = CommonField.WORKFLOW_RUN_ID
 
 

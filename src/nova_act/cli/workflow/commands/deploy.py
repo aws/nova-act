@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import click
 
+from nova_act.cli.core.clients.agentcore.constants import PUBLIC_NETWORK_MODE, VPC_NETWORK_MODE
 from nova_act.cli.core.constants import BUILD_DIR_PREFIX, DEFAULT_ENTRY_POINT
 from nova_act.cli.core.error_detection import (
     get_docker_build_failed_message,
@@ -58,6 +59,44 @@ def _handle_docker_error(build_dir: str | None) -> None:
     raise styled_error_exception(get_docker_build_failed_message(build_path=build_path))
 
 
+def _build_network_configuration(
+    network_mode: str | None, subnets: tuple[str, ...], security_groups: tuple[str, ...]
+) -> dict[str, object] | None:
+    """Build the AgentCore networkConfiguration.
+
+    Returns None when --network-mode was omitted, meaning "unspecified": a new runtime defaults to PUBLIC
+    and a redeploy keeps the runtime's current networking. An explicit --network-mode PUBLIC returns a
+    PUBLIC config so an intentional switch (for example VPC back to PUBLIC on redeploy) is honored, which
+    an omitted flag must not do.
+    """
+    if network_mode == VPC_NETWORK_MODE:
+        if not subnets or not security_groups:
+            raise styled_error_exception("VPC network mode requires at least one --subnet and one --security-group.")
+        return {
+            "networkMode": VPC_NETWORK_MODE,
+            "networkModeConfig": {"subnets": list(subnets), "securityGroups": list(security_groups)},
+        }
+    # PUBLIC or omitted: VPC options are not valid here.
+    if subnets or security_groups:
+        raise styled_error_exception(
+            "--subnet and --security-group need --network-mode VPC. Add it, or remove these options."
+        )
+    if network_mode == PUBLIC_NETWORK_MODE:
+        return {"networkMode": PUBLIC_NETWORK_MODE}
+    return None
+
+
+def _parse_env(env: tuple[str, ...]) -> dict[str, str]:
+    """Parse repeated KEY=VALUE --env options into a dict."""
+    parsed: dict[str, str] = {}
+    for item in env:
+        key, separator, val = item.partition("=")
+        if not separator or not key:
+            raise styled_error_exception(f"Invalid --env '{item}'; expected KEY=VALUE.")
+        parsed[key] = val
+    return parsed
+
+
 @click.command()
 @click.option("--name", "-n", help="Name of the workflow (auto-generated if using --source-dir)")
 @click.option("--source-dir", help="Path to source directory for quick-deploy")
@@ -78,6 +117,32 @@ def _handle_docker_error(build_dir: str | None) -> None:
     is_flag=True,
     help="Build container image remotely using AWS CodeBuild (recommended for non-ARM64 machines)",
 )
+@click.option(
+    "--network-mode",
+    type=click.Choice([PUBLIC_NETWORK_MODE, VPC_NETWORK_MODE], case_sensitive=False),
+    default=None,
+    help="AgentCore runtime network mode. Omit to default a new runtime to PUBLIC and keep an existing "
+    "runtime's current networking on redeploy; pass PUBLIC explicitly to force PUBLIC.",
+)
+@click.option("--subnet", "subnets", multiple=True, help="VPC subnet id (repeatable; required for VPC mode)")
+@click.option(
+    "--security-group",
+    "security_groups",
+    multiple=True,
+    help="VPC security group id (repeatable; required for VPC mode)",
+)
+@click.option(
+    "--env",
+    "env",
+    multiple=True,
+    help="Runtime environment variable as KEY=VALUE (repeatable). Omit to keep an existing runtime's variables "
+    "on redeploy; passing any --env replaces the whole set.",
+)
+@click.option(
+    "--bundle-wheels",
+    is_flag=True,
+    help="Install the project's wheels/*.whl into the image (each must install on linux/arm64, Python 3.12)",
+)
 def deploy(
     name: str | None,
     source_dir: str | None,
@@ -92,6 +157,11 @@ def deploy(
     s3_key_prefix: str | None,
     skip_s3_creation: bool,
     remote_build: bool,
+    network_mode: str | None,
+    subnets: tuple[str, ...],
+    security_groups: tuple[str, ...],
+    env: tuple[str, ...],
+    bundle_wheels: bool,
 ) -> None:
     """Deploy workflow to agentcore service."""
     # Initialize names the except ClientError handler reads, so a failure before they are
@@ -120,6 +190,13 @@ def deploy(
         # Use default entry_point if none provided
         effective_entry_point = entry_point or DEFAULT_ENTRY_POINT
 
+        network_configuration = _build_network_configuration(
+            network_mode=network_mode.upper() if network_mode else None,
+            subnets=subnets,
+            security_groups=security_groups,
+        )
+        environment_variables = _parse_env(env)
+
         # Deploy workflow using domain service
         deployer = WorkflowDeployer(
             session=session,
@@ -137,6 +214,9 @@ def deploy(
             s3_key_prefix=s3_key_prefix,
             skip_s3_creation=skip_s3_creation,
             remote_build=remote_build,
+            network_configuration=network_configuration,
+            environment_variables=environment_variables or None,
+            bundle_wheels=bundle_wheels,
         )
         workflow_info = deployer.deploy_workflow()
 
@@ -160,6 +240,10 @@ def deploy(
 
     except (CodeBuildError, ConfigurationError, DeploymentError, ValidationError) as e:
         raise styled_error_exception(str(e))
+
+    except (click.ClickException, click.Abort):
+        # Usage errors and a declined prompt already carry their own message.
+        raise
 
     except Exception as e:
         raise styled_error_exception(f"Unexpected error during deployment: {str(e)}") from e
