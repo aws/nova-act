@@ -52,6 +52,9 @@ class AgentCoreDeploymentService:
         skip_entrypoint_validation: bool = False,
         build_dir: str | None = None,
         overwrite_build_dir: bool = False,
+        network_configuration: dict[str, object] | None = None,
+        environment_variables: dict[str, str] | None = None,
+        bundle_wheels: bool = False,
     ):
         self.session = session
         self.agent_name = agent_name
@@ -65,6 +68,11 @@ class AgentCoreDeploymentService:
         self.skip_entrypoint_validation = skip_entrypoint_validation
         self.build_dir = build_dir
         self.overwrite_build_dir = overwrite_build_dir
+        # None network_configuration: a new runtime uses PUBLIC, and a redeploy keeps the runtime's current network.
+        self.network_configuration = network_configuration
+        # None environment_variables: a new runtime gets none, and a redeploy keeps the existing ones.
+        self.environment_variables = environment_variables
+        self.bundle_wheels = bundle_wheels
 
     def deploy_workflow(self) -> AgentCoreDeployment:
         """Deploy workflow through infrastructure orchestration."""
@@ -74,6 +82,9 @@ class AgentCoreDeploymentService:
         logger.info("Ensuring IAM execution role...")
         role_arn = self._ensure_execution_role()
         logger.info("Execution role ready")
+
+        # Fail a redeploy that cannot read the runtime it must preserve before the (slow) image build.
+        self._preflight_redeploy()
 
         logger.info("Building and pushing workflow container image...")
         image_tag, image_uri = self._build_and_push_image()
@@ -115,6 +126,7 @@ class AgentCoreDeploymentService:
             region=self.region,
             build_dir=Path(self.build_dir) if self.build_dir else None,
             force=self.overwrite_build_dir,
+            bundle_wheels=self.bundle_wheels,
         )
         build_dir = context_builder.prepare_build_context()
 
@@ -132,17 +144,29 @@ class AgentCoreDeploymentService:
 
     def _create_agentcore_runtime(self, image_uri: str, role_arn: str) -> str:
         """Create AgentCore runtime with configuration."""
-        agentcore_client = AgentCoreClient(session=self.session, region=self.region)
+        agentcore_client = self._agentcore_client()
         log_api_key_status(logger)
         tags = generate_workflow_tags(self.agent_name)
 
         config = AgentRuntimeConfig(
             container_uri=image_uri,
             role_arn=role_arn,
-            environment_variables={},
+            environment_variables=self.environment_variables,
             tags=tags,
+            network_configuration=self.network_configuration,
         )
         return agentcore_client.create_agent_runtime(name=self.agent_name, config=config)
+
+    def _preflight_redeploy(self) -> None:
+        """Check that a redeploy can read the existing runtime whose network and env it must keep."""
+        self._agentcore_client().preflight_redeploy(
+            name=self.agent_name,
+            network_configuration=self.network_configuration,
+            environment_variables=self.environment_variables,
+        )
+
+    def _agentcore_client(self) -> AgentCoreClient:
+        return AgentCoreClient(session=self.session, region=self.region)
 
     def _generate_image_tag(self) -> str:
         """Generate workflow-specific image tag."""

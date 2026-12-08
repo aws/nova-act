@@ -35,6 +35,12 @@ from nova_act.cli.core.exceptions import CodeBuildError
 logger = logging.getLogger(__name__)
 
 
+def _placeholder_source(buildspec: str) -> dict[str, str]:
+    """Project source carrying the buildspec. The location is a placeholder: start_build() overrides it with
+    sourceLocationOverride on every build."""
+    return {"type": "S3", "location": "placeholder/placeholder.zip", "buildspec": buildspec}
+
+
 class CodeBuildClient:
     """Client for AWS CodeBuild operations."""
 
@@ -61,6 +67,7 @@ class CodeBuildClient:
         project_name: str,
         service_role_arn: str | None = None,
         environment: dict[str, Any] | None = None,
+        buildspec: str | None = None,
     ) -> None:
         """Update an existing CodeBuild project's configuration."""
         try:
@@ -69,6 +76,8 @@ class CodeBuildClient:
                 kwargs["serviceRole"] = service_role_arn
             if environment:
                 kwargs["environment"] = environment
+            if buildspec:
+                kwargs["source"] = _placeholder_source(buildspec)
             self.client.update_project(**kwargs)
             logger.info(f"Updated CodeBuild project: {project_name}")
         except ClientError as e:
@@ -84,8 +93,7 @@ class CodeBuildClient:
         try:
             self.client.create_project(
                 name=project_name,
-                # Placeholder source -- start_build() overrides this via sourceLocationOverride
-                source={"type": "S3", "location": "placeholder/placeholder.zip", "buildspec": buildspec},
+                source=_placeholder_source(buildspec),
                 artifacts={"type": "NO_ARTIFACTS"},
                 environment={
                     "type": CODEBUILD_ENV_TYPE,

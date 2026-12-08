@@ -20,7 +20,7 @@ import uuid
 
 from boto3 import Session
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from nova_act.cli.core.clients.agentcore.constants import (
     AGENT_NAME_PREFIX,
@@ -45,6 +45,7 @@ from nova_act.cli.core.clients.agentcore.types import (
     ContainerConfiguration,
     CreateAgentRuntimeRequest,
     CreateAgentRuntimeResponse,
+    GetAgentRuntimeResponse,
     InvokeAgentRuntimeRequest,
     InvokeAgentRuntimeResponse,
     ListAgentRuntimesRequest,
@@ -78,7 +79,9 @@ class AgentCoreClient:
         logger.info(f"Invoking {agent_arn}...")
 
         response = self._invoke_agent_runtime(agent_arn=agent_arn, session_id=session_id, payload=payload)
-        parsed_response = parse_invoke_response(response.model_dump())
+        # Parse the boto response itself (contentType + streaming body), not the wrapper model around it, so
+        # the workflow's return value is printed instead of the whole response.
+        parsed_response = parse_invoke_response(response.response)
         return parsed_response["response"]
 
     def _invoke_agent_runtime(self, agent_arn: str, session_id: str, payload: str) -> InvokeAgentRuntimeResponse:
@@ -103,8 +106,8 @@ class AgentCoreClient:
             agentRuntimeId=agent_id,
             agentRuntimeArtifact=artifact,
             roleArn=config.role_arn,
-            networkConfiguration={"networkMode": PUBLIC_NETWORK_MODE},
-            environmentVariables=config.environment_variables,
+            networkConfiguration=config.network_configuration or {"networkMode": PUBLIC_NETWORK_MODE},
+            environmentVariables=config.environment_variables or {},
         )
 
     def _sanitize_name(self, name: str) -> str:
@@ -143,8 +146,8 @@ class AgentCoreClient:
             agentRuntimeName=sanitized_name,
             agentRuntimeArtifact=artifact,
             roleArn=config.role_arn,
-            networkConfiguration={"networkMode": PUBLIC_NETWORK_MODE},
-            environmentVariables=config.environment_variables,
+            networkConfiguration=config.network_configuration or {"networkMode": PUBLIC_NETWORK_MODE},
+            environmentVariables=config.environment_variables or {},
             tags=config.tags,
         )
 
@@ -179,24 +182,98 @@ class AgentCoreClient:
         """Update existing runtime and return its ARN."""
         logger.info(f"Agent runtime exists, updating: {sanitized_name}")
         existing_runtime = self._find_existing_runtime(agent_name=sanitized_name)
-        self.update_agent_runtime(agent_id=existing_runtime.agentRuntimeId, config=config)
+        effective_config = self._preserve_existing_config_on_update(
+            agent_id=existing_runtime.agentRuntimeId, config=config
+        )
+        self.update_agent_runtime(agent_id=existing_runtime.agentRuntimeId, config=effective_config)
         return existing_runtime.agentRuntimeArn
 
-    def _find_existing_runtime(self, agent_name: str) -> AgentRuntimeSummary:
-        """Find existing runtime by name with pagination support."""
+    def preflight_redeploy(
+        self,
+        name: str,
+        network_configuration: dict[str, object] | None,
+        environment_variables: dict[str, str] | None,
+    ) -> None:
+        """Before the image build, check that a redeploy can read the existing runtime it must preserve.
+
+        A redeploy that omits --network-mode or --env keeps the runtime's current network configuration and
+        environment variables, which needs bedrock-agentcore:GetAgentRuntime. Checking here fails a missing
+        permission in seconds instead of after the full image build and push. A first deploy (no runtime
+        with this name yet), or a redeploy that passes both, needs no read.
+        """
+        if network_configuration is not None and environment_variables is not None:
+            return
+        existing_runtime = self._find_runtime_or_none(agent_name=self._sanitize_name(name))
+        if existing_runtime is None:
+            return
+        self._read_existing_runtime(agent_id=existing_runtime.agentRuntimeId)
+
+    def _preserve_existing_config_on_update(self, agent_id: str, config: AgentRuntimeConfig) -> AgentRuntimeConfig:
+        """Keep the runtime's current network configuration and environment variables on redeploy when the
+        caller did not pass them. UpdateAgentRuntime replaces the whole config, so without this a redeploy
+        that omits --network-mode would move a VPC runtime back to PUBLIC, and one that omits --env would
+        clear its environment variables. A value the caller passed always wins.
+        """
+        if config.network_configuration is not None and config.environment_variables is not None:
+            return config
+        existing = self._read_existing_runtime(agent_id=agent_id)
+        update: dict[str, object] = {}
+        if config.network_configuration is None and existing.networkConfiguration is not None:
+            logger.info("No network mode passed on redeploy; preserving the runtime's existing network configuration.")
+            update["network_configuration"] = self._updatable_network_configuration(existing.networkConfiguration)
+        if config.environment_variables is None:
+            logger.info("No --env passed on redeploy; preserving the runtime's existing environment variables.")
+            update["environment_variables"] = existing.environmentVariables or {}
+        return config.model_copy(update=update)
+
+    @staticmethod
+    def _updatable_network_configuration(network: dict[str, object]) -> dict[str, object]:
+        """Keep only the fields a caller sets: networkMode plus, for VPC, subnets and securityGroups.
+
+        GetAgentRuntime also returns service-managed fields (for example requireServiceS3Endpoint), which
+        UpdateAgentRuntime rejects with a ValidationException ("Agents created after 2026-06-11T00:00:00Z
+        cannot modify requireServiceS3Endpoint"), so they must not be sent back.
+        """
+        updatable: dict[str, object] = {"networkMode": network.get("networkMode")}
+        mode_config = network.get("networkModeConfig")
+        if isinstance(mode_config, dict):
+            updatable["networkModeConfig"] = {
+                key: mode_config[key] for key in ("subnets", "securityGroups") if key in mode_config
+            }
+        return updatable
+
+    def _read_existing_runtime(self, agent_id: str) -> GetAgentRuntimeResponse:
+        """Read the runtime's current configuration so a redeploy can keep what the caller did not pass. Fails
+        closed: rather than silently falling back to PUBLIC networking or an empty environment, it raises so
+        the caller can grant the permission or pass --network-mode and --env explicitly.
+        """
+        try:
+            response = self.control_client.get_agent_runtime(agentRuntimeId=agent_id)
+        except (ClientError, BotoCoreError) as error:
+            raise DeploymentError(
+                f"Could not read the existing runtime's configuration ({error}). Grant "
+                "bedrock-agentcore:GetAgentRuntime, or pass --network-mode and --env explicitly to set them."
+            ) from error
+        return GetAgentRuntimeResponse(**response)
+
+    def _find_runtime_or_none(self, agent_name: str) -> AgentRuntimeSummary | None:
+        """Find an existing runtime by name; None when there is none."""
         next_token = None
         while True:
             response = self._list_agent_runtimes_page(next_token=next_token)
             runtime_match = self._search_runtime_in_page(response=response, agent_name=agent_name)
-
             if runtime_match:
                 return runtime_match
-
             next_token = response.nextToken
             if not next_token:
-                break
+                return None
 
-        raise DeploymentError(f"Could not find existing runtime: {agent_name}")
+    def _find_existing_runtime(self, agent_name: str) -> AgentRuntimeSummary:
+        """Find existing runtime by name with pagination support."""
+        runtime_match = self._find_runtime_or_none(agent_name=agent_name)
+        if runtime_match is None:
+            raise DeploymentError(f"Could not find existing runtime: {agent_name}")
+        return runtime_match
 
     def _list_agent_runtimes_page(self, next_token: str | None) -> ListAgentRuntimesResponse:
         """List agent runtimes for a single page."""

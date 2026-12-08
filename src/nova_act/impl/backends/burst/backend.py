@@ -18,6 +18,7 @@ from typing import Generic, Literal, TypeVar
 
 from strands.types.tools import ToolSpec
 
+from nova_act.impl import step_retry
 from nova_act.impl.backends.base import Backend
 from nova_act.impl.backends.burst.client import BurstClient
 from nova_act.impl.backends.burst.types import (
@@ -27,6 +28,8 @@ from nova_act.impl.backends.burst.types import (
     CreateActRequest,
     CreateSessionRequest,
     CreateWorkflowRunRequest,
+    GetWorkflowRunRequest,
+    GetWorkflowRunResponse,
     InvokeActStepRequest,
     UpdateActRequest,
     UpdateWorkflowRunRequest,
@@ -55,6 +58,8 @@ T = TypeVar("T", bound=BurstClient)
 class BurstBackend(Backend, Generic[T]):
     _client: T
 
+    def classify_step_error(self, error: Exception) -> step_retry.StepRetryVerdict:
+        return step_retry.classify_step_error(error)
 
     @staticmethod
     def _calls_to_awl_program(calls: Calls) -> str:
@@ -110,9 +115,14 @@ class BurstBackend(Backend, Generic[T]):
         return response.session_id
 
     def create_workflow_run(
-        self, workflow_definition_name: str, log_group_name: str | None = None, model_id: str = "nova-act-latest"
+        self,
+        workflow_definition_name: str,
+        log_group_name: str | None = None,
+        model_id: str = "nova-act-latest",
     ) -> WorkflowRun:
-        """Create a new workflow run and return WorkflowRun DTO."""
+        """Create a new workflow run and return WorkflowRun DTO.
+
+        """
         request = CreateWorkflowRunRequest(
             log_group_name=log_group_name,
             model_id=model_id,
@@ -124,6 +134,14 @@ class BurstBackend(Backend, Generic[T]):
             workflow_definition_name=workflow_definition_name,
             workflow_run_id=response.workflow_run_id,
         )
+
+    def get_workflow_run(self, workflow_definition_name: str, workflow_run_id: str) -> GetWorkflowRunResponse:
+        """Fetch an existing workflow run. Raises NotImplementedError if the client does not support it."""
+        request = GetWorkflowRunRequest(
+            workflow_definition_name=workflow_definition_name,
+            workflow_run_id=workflow_run_id,
+        )
+        return self._client.get_workflow_run(request)
 
     def send_act_telemetry(self, act: Act, success: ActGetResult | None, error: NovaActError | None) -> None:
         self._client.send_act_telemetry(act=act, success=success, error=error)

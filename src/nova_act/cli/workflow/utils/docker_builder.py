@@ -16,6 +16,7 @@
 import fnmatch
 import json
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
@@ -42,7 +43,8 @@ DEFAULT_EXCLUDE_DIRS: set[str] = {
 }
 
 # File patterns excluded from project copy during Docker build.
-DEFAULT_EXCLUDE_FILE_PATTERNS: set[str] = {"*.pyc", "*.pyo"}
+# .env files usually hold local secrets (API keys, AWS keys) and must not be baked into the image.
+DEFAULT_EXCLUDE_FILE_PATTERNS: set[str] = {"*.pyc", "*.pyo", ".env", ".env.*"}
 
 
 class DockerBuilder:
@@ -61,7 +63,7 @@ class DockerBuilder:
         logger.info(f"Template directory: {template_dir}")
 
         try:
-            self.build_dir = self.ensure_build_directory()
+            self.build_dir = self.ensure_build_directory(project_path=Path(project_path))
             logger.info(f"Build context directory: {self.build_dir}")
 
             self.prepare_build_dir(project_path=project_path, template_dir=template_dir)
@@ -76,14 +78,47 @@ class DockerBuilder:
         finally:
             self._cleanup_if_needed()
 
-    def ensure_build_directory(self) -> Path:
-        """Create build directory."""
+    def ensure_build_directory(self, preserve: Path | None = None, project_path: Path | None = None) -> Path:
+        """Create build directory.
+
+        Args:
+            preserve: An entry inside the build directory to keep when an existing directory is emptied on
+                overwrite (the processed template directory the build context is about to be copied from).
+            project_path: The project being built. An existing build directory that is this path or contains it
+                is never emptied, so the project source cannot be deleted before it is staged.
+        """
         if self.build_dir:
             if self.build_dir.exists() and not self.force:
                 raise ImageBuildError(f"Build directory exists: {self.build_dir}")
+            if self.build_dir.exists():
+                # Overwrite means replace: empty the reused directory so files from an earlier deploy (for example
+                # a stale wheels/*.whl) cannot leak into this image.
+                self._empty_build_dir(preserve=preserve, project_path=project_path)
             self.build_dir.mkdir(parents=True, exist_ok=True)
             return self.build_dir
         return Path(tempfile.mkdtemp(prefix=BUILD_DIR_PREFIX))
+
+    def _empty_build_dir(self, preserve: Path | None = None, project_path: Path | None = None) -> None:
+        """Remove everything inside the build directory except `preserve`, refusing the filesystem root, the
+        home directory, and a directory that is or contains the project being built."""
+        assert self.build_dir is not None
+        resolved = self.build_dir.resolve()
+        if resolved in (Path("/"), Path.home().resolve()):
+            raise ImageBuildError(f"Refusing to empty build directory: {self.build_dir}")
+        if project_path is not None and project_path.resolve().is_relative_to(resolved):
+            raise ImageBuildError(
+                f"Refusing to empty build directory {self.build_dir}: it contains the project {project_path}. "
+                "Choose a build directory outside the project."
+            )
+        logger.info(f"Emptying existing build directory: {self.build_dir}")
+        keep = preserve.resolve() if preserve is not None else None
+        for item in self.build_dir.iterdir():
+            if keep is not None and item.resolve() == keep:
+                continue
+            if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item)
+            else:
+                item.unlink()
 
     def prepare_build_dir(self, project_path: str, template_dir: Path) -> None:
         """Prepare build directory with templates and project files."""
@@ -160,6 +195,20 @@ class DockerBuilder:
         """Copy directory contents, excluding problematic dirs/files and warning about template overrides."""
         assert self.build_dir is not None
         ignore_fn = self._make_copytree_ignore()
+        real_root = Path(os.path.realpath(project_dir))
+
+        def _confined_copy(src: str | Path, dst: str | Path) -> object:
+            # Every staged file goes through here, including files reached through a symlinked directory.
+            # Staging dereferences symlinks, so a link to ~/.aws or /proc/self/environ would put host secrets
+            # into the build context (Docker and the CodeBuild zip both read it). Refuse anything that resolves
+            # outside the project.
+            real_src = Path(os.path.realpath(src))
+            if not real_src.is_relative_to(real_root):
+                raise ImageBuildError(
+                    f"Refusing to stage '{src}': it resolves to '{real_src}', which is outside the project "
+                    f"directory '{real_root}'. Remove the symlink or copy the file into the project."
+                )
+            return shutil.copy2(src, dst)
 
         for item in project_dir.iterdir():
             if self._should_exclude(item.name, item.is_dir()):
@@ -170,9 +219,15 @@ class DockerBuilder:
                 logger.warning(f"Source file '{item.name}' will override template file")
 
             if item.is_file():
-                shutil.copy(src=item, dst=self.build_dir / item.name)
+                _confined_copy(item, self.build_dir / item.name)
             elif item.is_dir():
-                shutil.copytree(src=item, dst=self.build_dir / item.name, dirs_exist_ok=True, ignore=ignore_fn)
+                shutil.copytree(
+                    src=item,
+                    dst=self.build_dir / item.name,
+                    dirs_exist_ok=True,
+                    ignore=ignore_fn,
+                    copy_function=_confined_copy,
+                )
 
     def build_docker_image(self) -> None:
         """Build Docker image."""

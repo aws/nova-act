@@ -21,6 +21,7 @@ from pydantic import JsonValue
 
 from nova_act.impl.interpreter import NovaActInterpreter
 from nova_act.impl.program.base import Call, CallResult, Program
+from nova_act.impl.step_retry import StepRetryVerdict
 from nova_act.tools.actuator.interface.actuator import ActionType
 from nova_act.tools.browser.interface.browser import BrowserObservation
 from nova_act.types.act_errors import ActInvalidModelGenerationError, ActInvalidToolError, ActInvalidToolSchemaError
@@ -89,6 +90,18 @@ class Backend(ABC):
             Step object containing the Program to run
         """
 
+    def classify_step_error(self, error: Exception) -> StepRetryVerdict:
+        """Decide whether a step that raised ``error`` may be re-sent.
+
+        By default a backend does not support step retry, so nothing is retried. Backends that do override this.
+
+        Args:
+            error: The exception raised by ``step``.
+
+        Returns:
+            The retry verdict for ``error``.
+        """
+        return StepRetryVerdict(retryable=False, reason="never:backend_unsupported")
 
     def get_auth_warning_message(self, message: str = "Authentication failed.", request_id: str | None = None) -> str:
         warning = self.get_auth_warning_message_for_backend(message)

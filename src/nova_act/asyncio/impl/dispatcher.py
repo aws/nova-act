@@ -24,6 +24,7 @@ from nova_act.impl.backends.factory import NovaActBackend
 from nova_act.impl.controller import ControlState, NovaStateController
 from nova_act.impl.inputs import validate_viewport_dimensions
 from nova_act.impl.program.base import Call, CallResult, Program
+from nova_act.impl.retry_policy import compute_retry_delay
 from nova_act.impl.thinker import Thinker
 from nova_act.tools.browser.default.util.image_helpers import get_source_image_from_data_url
 from nova_act.tools.browser.interface.types.agent_redirect_error import (
@@ -43,6 +44,7 @@ from nova_act.types.act_result import ActGetResult
 from nova_act.types.errors import ClientNotStarted
 from nova_act.types.events import EventType, LogType
 from nova_act.types.guardrail import GuardrailCallable
+from nova_act.types.retry import RetryConfig
 from nova_act.types.state.act import Act
 from nova_act.types.state.step import StepWithProgram
 from nova_act.util.decode_string import decode_awl_raw_program
@@ -171,6 +173,75 @@ def _log_time_worked(metadata: ActMetadata) -> None:
     trace_log_lines(message)
 
 
+def _retry_step(
+    f: Callable[
+        [ActDispatcher, Act, list[CallResult], dict[str, ActionType]],
+        Coroutine[object, object, StepWithProgram],
+    ],
+) -> Callable[
+    [ActDispatcher, Act, list[CallResult], dict[str, ActionType]],
+    Coroutine[object, object, StepWithProgram],
+]:
+    """Re-send a step while its error is retryable and the budget, act deadline and cancel state allow it.
+
+    With no RetryConfig the wrapped call runs exactly once, so behavior is unchanged unless a caller opts in.
+    """
+
+    @functools.wraps(f)
+    async def wrapper(
+        self: ActDispatcher, act: Act, call_results: list[CallResult], tool_map: dict[str, ActionType]
+    ) -> StepWithProgram:
+        # Step retry is opt-in: with no policy configured, run the call exactly once (behavior unchanged).
+        config = self._retry_config
+        if config is None:
+            return await f(self, act, call_results, tool_map)
+
+        # `attempt` counts the initial try, so config.attempts == 3 allows the first call plus two retries.
+        attempt = 1
+        while True:
+            try:
+                return await f(self, act, call_results, tool_map)
+            except Exception as e:
+                # The backend decides whether this error class is worth re-sending (row 14). Stop when the
+                # error is not retryable, or when the attempt budget is used up.
+                verdict = self._backend.classify_step_error(e)
+                if not verdict.retryable or attempt >= config.attempts:
+                    raise
+
+                # Wait time: the server-requested Retry-After wait if present, otherwise exponential backoff with
+                # jitter. None means that wait is longer than the policy will honor, so give up rather than wait.
+                delay = compute_retry_delay(config, attempt, verdict.retry_after_seconds)
+                if delay is None:
+                    raise
+
+                # Never wait past the act's deadline. If the window is already spent, stop and surface a
+                # timeout (keeping the underlying error as the cause); otherwise shorten the wait to what is left.
+                if act.deadline is not None:
+                    remaining = act.deadline - time.time()
+                    if remaining <= 0:
+                        act.did_timeout = True
+                        raise ActTimeoutError() from e
+                    delay = min(delay, remaining)
+
+                # Bail before spending the backoff if the act was already cancelled.
+                if self._controller.state == ControlState.CANCELLED:
+                    self._cancel_act(act)
+
+                _LOGGER.warning(
+                    f"Retrying step after {verdict.reason} (attempt {attempt}/{config.attempts}); waiting {delay:.2f}s"
+                )
+                await asyncio.sleep(delay)
+
+                # A pause or cancel may have arrived during the backoff; honor both before re-sending so a long
+                # wait does not keep hammering the backend. Mirrors the pause/cancel handling in the main loop.
+                while self._controller.state == ControlState.PAUSED:
+                    await asyncio.sleep(0.1)
+                if self._controller.state == ControlState.CANCELLED:
+                    self._cancel_act(act)
+
+                attempt += 1
+
+    return wrapper
 
 
 class ActDispatcher:
@@ -183,12 +254,14 @@ class ActDispatcher:
         tools: list[ActionType] | None = None,
         state_guardrail: GuardrailCallable | None = None,
         actuator: ActuatorBase | None = None,
+        retry_config: RetryConfig | None = None,
     ):
         self._backend = backend
         self._tools = (tools or []).copy()
         self._human_input_callbacks = human_input_callbacks
         self._tool_map = {tool.tool_name: tool for tool in self._tools}
         self._actuator = actuator
+        self._retry_config = retry_config
 
         self._canceled = False
         self._event_handler = event_handler
@@ -213,6 +286,7 @@ class ActDispatcher:
         )
         raise ActCanceledError()
 
+    @_retry_step
     async def _invoke_step(
         self, act: Act, call_results: list[CallResult], tool_map: dict[str, ActionType]
     ) -> StepWithProgram:
@@ -251,6 +325,9 @@ class ActDispatcher:
 
         with self._controller as control:
             end_time = time.time() + act.timeout
+            # Publish the act's absolute deadline so the step-retry loop (_retry_step) can clamp its
+            # backoff to the time remaining.
+            act.deadline = end_time
 
             while True:
                 # Check time out / max steps

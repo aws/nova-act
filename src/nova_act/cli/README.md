@@ -482,15 +482,37 @@ Console links provide access to:
 
 ### Build Configuration
 ```bash
-# Skip building (use existing image)
-act workflow deploy --no-build
+# Build the image in AWS CodeBuild instead of local Docker
+act workflow deploy --name my-workflow --source-dir ./src --remote-build
 
 # Custom build directory
 act workflow deploy --build-dir /tmp/my-build
 
 # Custom ECR repository
 act workflow deploy --ecr-repo 123456789012.dkr.ecr.us-east-1.amazonaws.com/my-repo
+
+# Install the project's wheels/*.whl into the image
+act workflow deploy --name my-workflow --source-dir ./src --bundle-wheels
 ```
+
+**Bundled wheels** (`--bundle-wheels`): installs every `wheels/*.whl` in the project into the image, after
+`requirements.txt`. The bundled build replaces any installed build of that package (even at the same version),
+then pip adds the wheel's dependencies that are still missing. A package already installed from
+`requirements.txt` stays at its pinned version when that version satisfies the wheel; if it does not, pip
+replaces it with one that does and prints a warning. It is off by default: without the flag, `wheels/*.whl`
+files are not installed (the CLI logs a warning). Each wheel must install on the runtime image (linux/arm64,
+Python 3.12): ship a pure-Python wheel (`py3-none-any`) or one built for manylinux aarch64 and `cp312`. The
+build stops with an error naming `wheels/` when a wheel does not fit the image or a dependency cannot be found.
+
+**Remote Build** (`--remote-build`): AgentCore runs arm64 images. Without this flag the CLI runs
+`docker build --platform linux/arm64` locally, which needs Docker and, on an x86 machine, arm64 emulation.
+With it, the CLI uploads the build context to its default S3 bucket (`codebuild-sources/`), creates or
+updates a CodeBuild project `nova-act-build-{workflow-slug}-{hash}-{region}` (an ARM container), and builds and
+pushes the image there. Each workflow gets its own project per region, so workflows in one account do not change
+each other's build role, and every redeploy of a workflow reuses its project. Earlier CLI versions used one
+shared project, `nova-act-build-{region}`; it is no longer used, and you can delete it. The uploaded zip stays
+in the bucket under `codebuild-sources/`. The project's service role is the workflow's execution role, so the
+caller needs `iam:PassRole` on it. No local Docker is needed.
 
 **Build Artifact Preservation**:
 
@@ -503,6 +525,10 @@ act workflow deploy --source-dir /path/to/code --build-dir /tmp/my-build
 # Overwrite existing build directory without prompting
 act workflow deploy --source-dir /path/to/code --build-dir /tmp/my-build --overwrite-build-dir
 ```
+
+`--overwrite-build-dir` deletes everything in the build directory before copying the new build context, so
+files from an earlier deploy cannot end up in the image. The CLI refuses to empty `/`, your home directory, or
+a directory that is or contains the project.
 
 **Default Behavior**: 
 - Builds are stored in `~/.act_cli/builds/{workflow-name}/`
@@ -527,6 +553,104 @@ rm -rf ~/.act_cli/builds/my-workflow
 # Remove all builds
 rm -rf ~/.act_cli/builds/
 ```
+
+### VPC Network Mode
+
+By default the AgentCore runtime uses the PUBLIC network mode, which needs no VPC setup. To run the
+runtime in your own VPC, pass `--network-mode VPC` with at least one private `--subnet` and your own
+`--security-group`:
+
+```bash
+act workflow deploy --name my-workflow --source-dir ./src --network-mode VPC \
+  --subnet subnet-aaa --subnet subnet-bbb --security-group sg-123
+```
+
+The runtime's ENIs land in the given subnets behind the given security group. The CLI does not create or
+change any network resources: you bring the subnets, the security group, and the endpoints the runtime
+needs. Set them up once per VPC (CDK, CloudFormation, Terraform, or the console) and keep them long-lived,
+not tied to a per-deploy stack. AgentCore can keep a runtime's ENIs for some time after the runtime is
+deleted (see the AWS guide below), which blocks tearing down a security group or endpoint along with it.
+
+**Network mode on redeploy:** `--network-mode` is optional. Omit it and a new runtime defaults to PUBLIC,
+while a redeploy of an existing runtime keeps whatever network configuration it already has (a VPC runtime
+stays in its VPC with the same subnets and security group). To change the mode, pass it explicitly:
+`--network-mode PUBLIC` moves a VPC runtime back to PUBLIC, and `--network-mode VPC` (with `--subnet` and
+`--security-group`) moves it into a VPC. To preserve an existing runtime's network configuration the CLI
+reads it with `bedrock-agentcore:GetAgentRuntime`; if that read is denied or fails, the redeploy stops with
+an error rather than silently changing the network, so grant that permission or pass `--network-mode`
+explicitly. The CLI makes this read before it builds the image, so a missing permission fails in seconds.
+
+**What the runtime needs in the VPC:**
+
+- A **runtime security group**: no inbound rules; outbound HTTPS (443) so the runtime can reach the Nova
+  Act service and the endpoints below. This is what you pass to `--security-group`.
+- **Internet egress through a NAT gateway (required).** There is no VPC endpoint service for Nova Act, so the
+  runtime reaches `nova-act.<region>.amazonaws.com` (and any website the workflow opens) over the internet.
+  The runtime subnets must route `0.0.0.0/0` to a NAT gateway. Without it the runtime pulls its image but
+  times out calling Nova Act. The NAT gateway also gives the runtime S3 (for ECR image layers) and the AWS
+  service endpoints.
+- **Optional VPC endpoints**, to keep AWS traffic inside the VPC instead of going through NAT: an S3 gateway
+  endpoint, and interface endpoints with private DNS for `com.amazonaws.<region>.bedrock-agentcore`,
+  `...bedrock-agentcore-control`, `...ecr.api`, `...ecr.dkr` and `...logs`. Their endpoint security group must
+  allow HTTPS from the runtime security group. Private DNS applies VPC-wide, so other workloads in the VPC
+  resolve to these endpoints too.
+- The VPC must have **DNS resolution** and **DNS hostnames** turned on.
+
+AWS guide for running AgentCore in a VPC:
+https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-vpc.html
+
+**Reference CDK** (adapt the VPC lookup and names to your account):
+
+```typescript
+import { Stack } from 'aws-cdk-lib';
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+
+const vpc = ec2.Vpc.fromLookup(this, 'Vpc', { vpcId: 'vpc-xxxxxxxx' });
+const region = Stack.of(this).region;
+
+// Runtime security group: no inbound, outbound HTTPS only. Pass this to --security-group.
+const runtimeSg = new ec2.SecurityGroup(this, 'NovaActRuntimeSg', {
+  vpc,
+  allowAllOutbound: false,
+  description: 'Nova Act AgentCore runtime',
+});
+runtimeSg.addEgressRule(ec2.Peer.anyIpv4(), ec2.Port.tcp(443), 'HTTPS to endpoints and the Nova Act service');
+
+// Optional (with the endpoints below): endpoint security group, HTTPS from the runtime.
+const endpointSg = new ec2.SecurityGroup(this, 'NovaActEndpointSg', { vpc, allowAllOutbound: false });
+endpointSg.addIngressRule(runtimeSg, ec2.Port.tcp(443), 'HTTPS from the runtime');
+
+// Optional: interface endpoints (private DNS on), so this AWS traffic does not go through NAT.
+for (const name of ['bedrock-agentcore', 'bedrock-agentcore-control', 'ecr.api', 'ecr.dkr', 'logs']) {
+  new ec2.InterfaceVpcEndpoint(this, `Vpce-${name}`, {
+    vpc,
+    service: new ec2.InterfaceVpcEndpointService(`com.amazonaws.${region}.${name}`, 443),
+    privateDnsEnabled: true,
+    securityGroups: [endpointSg],
+    subnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+  });
+}
+
+// The runtime subnets (PRIVATE_WITH_EGRESS) must route 0.0.0.0/0 to a NAT gateway: the Nova Act service
+// has no VPC endpoint, so it is reached over the internet.
+
+// Optional: S3 gateway endpoint, so ECR image layers do not go through NAT.
+new ec2.GatewayVpcEndpoint(this, 'S3Gateway', { vpc, service: ec2.GatewayVpcEndpointAwsService.S3 });
+```
+
+CloudFormation (`AWS::EC2::SecurityGroup`, `AWS::EC2::VPCEndpoint`) or Terraform (`aws_security_group`,
+`aws_vpc_endpoint`) express the same resources.
+
+**Deploy-time environment variables (`--env`):** set on the runtime itself, for every invoke. This differs
+from `AC_HANDLER_ENV` (see [Environment Variables](#environment-variables)), which one invoke payload sets for
+that invoke only. Pass them with `--env KEY=VALUE` (repeatable). On redeploy, omit `--env` to keep
+the runtime's current variables (the CLI reads them with `bedrock-agentcore:GetAgentRuntime`, as for the
+network). Passing any `--env` replaces the whole set: a variable you do not pass again is removed.
+
+Do not put secrets in runtime environment variables. They are stored in plain text, and anyone allowed
+`bedrock-agentcore:GetAgentRuntime` on the runtime can read them. Keep secrets (such as the Nova Act API key)
+in AWS Secrets Manager and read them at run time; grant the execution role `secretsmanager:GetSecretValue` on
+that secret (the CLI-created role does not include it).
 
 ### Execution Options
 ```bash
@@ -716,9 +840,33 @@ For full CLI functionality including deployment and execution:
         "iam:GetRole",
         "iam:PutRolePolicy",
         "iam:DeleteRolePolicy",
-        "iam:AttachRolePolicy"
+        "iam:AttachRolePolicy",
+        "iam:UpdateAssumeRolePolicy"
       ],
       "Resource": "arn:aws:iam::*:role/nova-act-*"
+    },
+    {
+      "Sid": "PassExecutionRole",
+      "Effect": "Allow",
+      "Action": ["iam:PassRole"],
+      "Resource": "arn:aws:iam::*:role/nova-act-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": ["bedrock-agentcore.amazonaws.com", "codebuild.amazonaws.com"]
+        }
+      }
+    },
+    {
+      "Sid": "CodeBuildRemoteBuild",
+      "Effect": "Allow",
+      "Action": [
+        "codebuild:CreateProject",
+        "codebuild:UpdateProject",
+        "codebuild:BatchGetProjects",
+        "codebuild:StartBuild",
+        "codebuild:BatchGetBuilds"
+      ],
+      "Resource": "arn:aws:codebuild:*:*:project/nova-act-build-*"
     },
     {
       "Sid": "ECRRepositoryManagement",
@@ -772,14 +920,25 @@ For full CLI functionality including deployment and execution:
       "Resource": "arn:aws:s3:::nova-act-*/*"
     },
     {
-      "Sid": "BedrockAgentCoreControl",
+      "Sid": "BedrockAgentCoreCreateAndList",
       "Effect": "Allow",
       "Action": [
         "bedrock-agentcore:CreateAgentRuntime",
-        "bedrock-agentcore:UpdateAgentRuntime",
         "bedrock-agentcore:ListAgentRuntimes"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "BedrockAgentCoreWorkflowRuntimes",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:UpdateAgentRuntime",
+        "bedrock-agentcore:GetAgentRuntime"
+      ],
+      "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "Condition": {
+        "Null": { "aws:ResourceTag/nova-act-workflow-definition-v1": "false" }
+      }
     },
     {
       "Sid": "BedrockAgentCoreData",
@@ -854,6 +1013,16 @@ For developers who deploy workflows but use pre-created execution roles:
     },
     {
       "Effect": "Allow",
+      "Action": ["iam:PassRole"],
+      "Resource": "arn:aws:iam::*:role/nova-act-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": ["bedrock-agentcore.amazonaws.com", "codebuild.amazonaws.com"]
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
       "Action": [
         "ecr:GetAuthorizationToken",
         "ecr:DescribeRepositories",
@@ -890,12 +1059,33 @@ For developers who deploy workflows but use pre-created execution roles:
     {
       "Effect": "Allow",
       "Action": [
+        "codebuild:CreateProject",
+        "codebuild:UpdateProject",
+        "codebuild:BatchGetProjects",
+        "codebuild:StartBuild",
+        "codebuild:BatchGetBuilds"
+      ],
+      "Resource": "arn:aws:codebuild:*:*:project/nova-act-build-*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
         "bedrock-agentcore:CreateAgentRuntime",
-        "bedrock-agentcore:UpdateAgentRuntime",
         "bedrock-agentcore:ListAgentRuntimes",
         "bedrock-agentcore:InvokeAgentRuntime"
       ],
       "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "bedrock-agentcore:UpdateAgentRuntime",
+        "bedrock-agentcore:GetAgentRuntime"
+      ],
+      "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "Condition": {
+        "Null": { "aws:ResourceTag/nova-act-workflow-definition-v1": "false" }
+      }
     },
     {
       "Effect": "Allow",
@@ -922,15 +1112,24 @@ For developers who deploy workflows but use pre-created execution roles:
 **Usage**: Provide existing role with `--execution-role-arn` flag:
 ```bash
 act workflow deploy --source-dir /path/to/code \
-  --execution-role-arn arn:aws:iam::123456789012:role/my-execution-role
+  --execution-role-arn arn:aws:iam::123456789012:role/nova-act-my-execution-role
 ```
+
+The `iam:PassRole` statement matches roles named `nova-act-*`. Name your execution role that way, or change
+that statement's `Resource` to your role's ARN. The CodeBuild statement is needed only for `--remote-build`
+(the build project runs as the execution role, so the role is also passed to `codebuild.amazonaws.com`).
+
+`GetAgentRuntime` and `UpdateAgentRuntime` are limited to runtimes the CLI created (it tags each runtime
+with `nova-act-workflow-definition-v1`). Do not widen them to every runtime: `GetAgentRuntime` returns a
+runtime's environment variables in plain text.
 
 ### Permission Requirements by Command
 
 | Command | Required Permissions |
 |---------|---------------------|
 | `create` | STS, Nova Act, S3 (unless `--skip-s3-creation`) |
-| `deploy` | STS, IAM (unless `--execution-role-arn`), ECR, S3, Bedrock AgentCore, Nova Act |
+| `deploy` | STS, IAM (unless `--execution-role-arn`), `iam:PassRole` on the execution role, ECR, S3, Bedrock AgentCore, Nova Act |
+| `deploy --remote-build` | The `deploy` permissions plus CodeBuild (`nova-act-build-*` projects) |
 | `run` | STS, Bedrock AgentCore |
 | `run --tail-logs` | STS, Bedrock AgentCore, CloudWatch Logs |
 | `list` | STS only |

@@ -50,6 +50,9 @@ class WorkflowDeployer:
         s3_key_prefix: str | None = None,
         skip_s3_creation: bool = False,
         remote_build: bool = False,
+        network_configuration: dict[str, object] | None = None,
+        environment_variables: dict[str, str] | None = None,
+        bundle_wheels: bool = False,
     ):
         """Initialize workflow deployer with deployment configuration.
 
@@ -69,6 +72,11 @@ class WorkflowDeployer:
             s3_key_prefix: S3 key prefix for workflow export configuration (optional)
             skip_s3_creation: Skip S3 bucket creation if True
             remote_build: Build container image remotely using AWS CodeBuild if True
+            network_configuration: AgentCore networkConfiguration dict; None means PUBLIC for a new runtime
+                and the current network on redeploy
+            environment_variables: Environment variables for the AgentCore runtime (optional; None keeps an
+                existing runtime's variables on redeploy)
+            bundle_wheels: Install the project's wheels/*.whl into the image if True
         """
         self.session = session
         self.workflow_name = workflow_name
@@ -85,6 +93,9 @@ class WorkflowDeployer:
         self.s3_key_prefix = s3_key_prefix
         self.skip_s3_creation = skip_s3_creation
         self.remote_build = remote_build
+        self.network_configuration = network_configuration
+        self.environment_variables = environment_variables
+        self.bundle_wheels = bundle_wheels
         self.logger = logging.getLogger(__name__)
 
     def deploy_workflow(self) -> WorkflowInfo:
@@ -124,6 +135,9 @@ class WorkflowDeployer:
             skip_entrypoint_validation=self.skip_entrypoint_validation,
             build_dir=resolved_build_dir,
             overwrite_build_dir=force_overwrite,
+            network_configuration=self.network_configuration,
+            environment_variables=self.environment_variables,
+            bundle_wheels=self.bundle_wheels,
         )
 
         agentcore_deployment = deployment_service.deploy_workflow()

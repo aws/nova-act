@@ -13,6 +13,7 @@
 # limitations under the License.
 """AgentCore workflow building operations."""
 
+import logging
 import re
 import shutil
 import tempfile
@@ -20,6 +21,8 @@ from pathlib import Path
 
 from nova_act.cli.core.exceptions import ImageBuildError
 from nova_act.cli.workflow.utils.docker_builder import DockerBuilder
+
+logger = logging.getLogger(__name__)
 
 _TEMP_TEMPLATE_PREFIX = "agentcore-templates-"
 
@@ -35,6 +38,7 @@ class BuildContextPreparer:
         region: str,
         build_dir: Path | None = None,
         force: bool = False,
+        bundle_wheels: bool = False,
     ):
         self.image_tag = image_tag
         self.project_path = project_path
@@ -42,6 +46,7 @@ class BuildContextPreparer:
         self.region = region
         self.build_dir: Path | None = build_dir
         self.force = force
+        self.bundle_wheels = bundle_wheels
 
     def prepare_build_context(self) -> Path:
         """Prepare build context directory with templates and project files.
@@ -49,12 +54,17 @@ class BuildContextPreparer:
         Returns the path to the ready-to-build directory. Caller is responsible for cleanup.
         """
         self._validate_build_requirements()
+        self._warn_on_ignored_wheels()
 
         temp_template_dir = self._create_processed_template_dir()
 
         try:
             builder = DockerBuilder(image_tag=self.image_tag, build_dir=self.build_dir, force=self.force)
-            builder.build_dir = builder.ensure_build_directory()
+            # Keep the processed templates (written under build_dir/templates when build_dir is set) while a reused
+            # build directory is emptied.
+            builder.build_dir = builder.ensure_build_directory(
+                preserve=temp_template_dir, project_path=Path(self.project_path)
+            )
             builder.prepare_build_dir(project_path=self.project_path, template_dir=temp_template_dir)
 
             if builder.original_build_dir is not None:
@@ -110,9 +120,19 @@ class BuildContextPreparer:
 
         return temp_dir
 
+    def _warn_on_ignored_wheels(self) -> None:
+        """Say so when the project has wheels/*.whl that will not be installed (no --bundle-wheels)."""
+        if not self.bundle_wheels and any((Path(self.project_path) / "wheels").glob("*.whl")):
+            logger.warning(
+                "Found wheels/*.whl in the project; they are not installed. Pass --bundle-wheels to install."
+            )
+
     def _update_dockerfile_entry_point(self, dockerfile_path: Path) -> None:
-        """Update Dockerfile template variables (entry point, region)."""
+        """Update Dockerfile template variables (entry point, region, bundle_wheels)."""
         content = dockerfile_path.read_text()
         content = re.sub(pattern=r"\{\{entry_point\}\}", repl=self.entry_point, string=content)
         content = re.sub(pattern=r"\{\{region\}\}", repl=self.region, string=content)
+        content = re.sub(
+            pattern=r"\{\{bundle_wheels\}\}", repl="true" if self.bundle_wheels else "false", string=content
+        )
         dockerfile_path.write_text(content)

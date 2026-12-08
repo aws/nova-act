@@ -21,6 +21,8 @@ from nova_act.impl.backends.burst.types import (
     CreateSessionResponse,
     CreateWorkflowRunRequest,
     CreateWorkflowRunResponse,
+    GetWorkflowRunRequest,
+    GetWorkflowRunResponse,
     InvokeActStepRequest,
     InvokeActStepResponse,
     UpdateActRequest,
@@ -57,6 +59,14 @@ class BurstClient(ABC):
     @abstractmethod
     def update_workflow_run(self, request: UpdateWorkflowRunRequest) -> UpdateWorkflowRunResponse:
         """Update a workflow run with type-safe request/response."""
+
+    def get_workflow_run(self, request: GetWorkflowRunRequest) -> GetWorkflowRunResponse:
+        """Get a workflow run with type-safe request/response.
+
+        Not every backend supports this; the default raises NotImplementedError and concrete
+        clients that support GetWorkflowRun (for example the AWS service client) override it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not support get_workflow_run")
 
     def send_act_telemetry(self, act: Act, success: ActGetResult | None, error: NovaActError | None) -> None:
         """Send telemetry for an act. By default, do not send any."""

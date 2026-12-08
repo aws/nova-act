@@ -17,7 +17,12 @@ import functools
 import os
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Union,
+)
 
 from boto3 import Session
 from botocore.config import Config
@@ -52,6 +57,7 @@ FREE_TIER_MESSAGE = (
 AWS_SERVICE_MESSAGE = f"Running on {NOVA_ACT_AWS_SERVICE}.\n"
 
 
+
 class BotoSessionKwargs(TypedDict, total=False):
     """Enforce static typing for kwargs passed to boto3.Session.
 
@@ -84,6 +90,10 @@ def set_current_workflow(workflow: Workflow | None) -> None:
     current_workflow.set(workflow)
 
 
+
+
+
+
 def workflow(  # type: ignore[explicit-any]
     model_id: str,
     boto_session_kwargs: BotoSessionKwargs | None = None,
@@ -105,6 +115,7 @@ def workflow(  # type: ignore[explicit-any]
     will automatically check for AWS credentials in environment variables (AWS_PROFILE,
     AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, etc.). If no environment credentials are found,
     a default boto3 Session will be created with us-east-1 region.
+
 
     Args:
         model_id: The model ID to use (e.g., "nova-act-latest"). For valid values of `model_id`, see
@@ -131,6 +142,7 @@ def workflow(  # type: ignore[explicit-any]
         def my_workflow():
             nova = NovaAct(starting_page="https://example.com")
             # ... workflow logic ...
+
     """
 
     def decorator(f: Callable[..., Any]) -> Callable[..., Any]:  # type: ignore[explicit-any]
@@ -151,7 +163,7 @@ def workflow(  # type: ignore[explicit-any]
                 finally:
                     set_current_workflow(outer_workflow)
 
-        return wrapper
+        return wrapper  # pragma: no cover
 
     return decorator
 
@@ -321,6 +333,7 @@ class Workflow:
         # Notify the user as to which backend they are using.
         _TRACE_LOGGER.info(AWS_SERVICE_MESSAGE if isinstance(self._backend, StarburstBackend) else FREE_TIER_MESSAGE)
 
+
         # Validation ensures workflow_definition_name and log_group_name are normalized
         self._workflow_run = self._backend.create_workflow_run(
             workflow_definition_name=self._workflow_definition_name,
@@ -329,6 +342,7 @@ class Workflow:
         )
         _LOGGER.info(f"Created workflow run {self._workflow_run.workflow_run_id} with model {self._model_id}.")
         return self
+
 
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: BaseException | None

@@ -41,6 +41,11 @@ class AgentRuntimeConfig(BaseModel):
     role_arn: str
     environment_variables: dict[str, str] | None = None
     tags: dict[str, str] | None = None
+    # None: a new runtime uses PUBLIC, and a redeploy keeps the runtime's current network. Set to a full
+    # networkConfiguration dict (for example
+    # {"networkMode": "VPC", "networkModeConfig": {"subnets": [...], "securityGroups": [...]}}) to run the
+    # runtime in a VPC.
+    network_configuration: dict[str, object] | None = None
 
 
 class AgentRuntimeResponse(BaseModel):
@@ -60,7 +65,7 @@ class CreateAgentRuntimeRequest(BaseModel):
     agentRuntimeName: str
     agentRuntimeArtifact: AgentRuntimeArtifact
     roleArn: str
-    networkConfiguration: dict[str, str]
+    networkConfiguration: dict[str, object]
     environmentVariables: dict[str, str] | None = None
     tags: dict[str, str] | None = None
 
@@ -73,7 +78,7 @@ class UpdateAgentRuntimeRequest(BaseModel):
     agentRuntimeId: str
     agentRuntimeArtifact: AgentRuntimeArtifact
     roleArn: str
-    networkConfiguration: dict[str, str]
+    networkConfiguration: dict[str, object]
     environmentVariables: dict[str, str] | None = None
 
 
@@ -100,6 +105,17 @@ class UpdateAgentRuntimeResponse(BaseModel):
     model_config = {"extra": "allow"}
 
     agentRuntimeArn: str
+
+
+class GetAgentRuntimeResponse(BaseModel):
+    """Response from getting a single agent runtime (used to read its current networkConfiguration and
+    environmentVariables on redeploy)."""
+
+    model_config = {"extra": "allow"}
+
+    # Returned for every runtime (PUBLIC returns {"networkMode": "PUBLIC"}); VPC also has networkModeConfig.
+    networkConfiguration: dict[str, object] | None = None
+    environmentVariables: dict[str, str] | None = None
 
 
 class AgentRuntimeSummary(BaseModel):
