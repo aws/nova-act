@@ -19,6 +19,8 @@ from urllib.request import url2pathname
 from nova_act.types.act_errors import ActActuationError
 from nova_act.types.errors import InvalidURL
 
+_LOCAL_FILE_URL_HOSTS = frozenset({"", "localhost"})
+
 
 def validate_file_url(candidate_url: str, allowed_paths: list[str]) -> None:
     """
@@ -185,8 +187,11 @@ def _file_url_to_native_path(file_url: str) -> str:
     Convert a file:// URL to an OS-native filesystem path.
 
     Correctly handles Windows drive letters (e.g. "file:///C:/foo" -> "C:\\foo") and
-    POSIX paths (e.g. "file:///tmp/foo" -> "/tmp/foo"), including malformed URLs with
-    extra leading slashes (e.g. "file:////tmp/foo" -> "/tmp/foo").
+    POSIX paths (e.g. "file:///tmp/foo" -> "/tmp/foo").
+
+    Only local files are supported. On Windows, Chrome opens ``file://<host>/<path>`` as a UNC path
+    (an SMB connection to ``<host>``), so a URL that names a remote host, or that is itself UNC or
+    device shaped (for example ``file:////host/share``), is rejected instead of being reduced to its path.
 
     Note: once the minimum supported Python version is 3.13, this can be replaced
     with pathlib.Path.from_uri().
@@ -196,17 +201,40 @@ def _file_url_to_native_path(file_url: str) -> str:
 
     Returns:
         OS-native filesystem path string
+
+    Raises:
+        InvalidURL: If the URL names a host other than localhost, or is UNC/device shaped
     """
-    # Extract the path component from the file:// URL.
-    url_path = urlparse(file_url).path
+    try:
+        parsed = urlparse(file_url)
+    except ValueError as e:
+        # For example an unterminated IPv6 host such as "file://[::1/x"
+        raise InvalidURL(f"Blocked malformed file url: '{file_url}'") from e
 
-    # Collapse any leading duplicate slashes down to a single slash. urlparse leaves
-    # them behind for malformed URLs with extra slashes (e.g. "file:////tmp/foo"
-    # parses to "//tmp/foo"), which would otherwise break path matching.
-    while url_path.startswith("//"):
-        url_path = url_path[1:]
+    # Only an empty host or localhost refers to this machine. Anything else is a remote host.
+    if parsed.netloc.lower() not in _LOCAL_FILE_URL_HOSTS:
+        raise InvalidURL(f"Blocked file url: remote host in file:// URLs is not allowed: '{file_url}'")
 
-    return url2pathname(url_path)
+    # Browsers treat backslashes as slashes, so a backslash-prefixed host is a remote host to Chrome.
+    # A path that still begins with two separators is a UNC/device path, not a local one. Do not
+    # collapse such leading slashes into a local-looking path: that is how "file:////host/share"
+    # would otherwise be matched against the allowlist as "/host/share".
+    url_path = parsed.path
+    if url_path.replace("\\", "/").startswith("//"):
+        raise InvalidURL(
+            f"Blocked file url: UNC or device path is not allowed (use file:///path with exactly three slashes): '{file_url}'"
+        )
+
+    native_path = url2pathname(url_path)
+
+    # Defense in depth: the platform conversion must not yield a UNC or device path either.
+    # Mixed separators (for example an encoded slash after a backslash) count as UNC too.
+    if native_path.replace("\\", "/").startswith("//"):
+        raise InvalidURL(
+            f"Blocked file url: UNC or device path is not allowed (use file:///path with exactly three slashes): '{file_url}'"
+        )
+
+    return native_path
 
 
 def _normalize_path(path: str) -> Path:

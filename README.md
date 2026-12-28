@@ -416,6 +416,7 @@ if __name__ == "__main__":
 
 **Note:** If you don't provide `boto_session_kwargs` and don't use an API key, the workflow will automatically load AWS credentials using boto3 (more details [here](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/configuration.html) on how boto3 loads AWS credentials).
 
+
 ### Best Practices
 
 #### Multi-threading

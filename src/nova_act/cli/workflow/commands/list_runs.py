@@ -27,8 +27,13 @@ if TYPE_CHECKING:
     from nova_act.cli.core.clients.nova_act.types import WorkflowRunSummary
 
 
+_STATUS_CHOICES = ["RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT"]
+
+
 def _format_duration(run: WorkflowRunSummary) -> str:
-    """Format duration from startedAt/endedAt."""
+    """Format duration from startedAt/endedAt; "scheduled" for a run that has not started, "-" if it never will."""
+    if run.startedAt is None:
+        return "scheduled" if run.status == "SCHEDULED" else "-"
     if not run.endedAt:
         return "running"
     delta = run.endedAt - run.startedAt
@@ -60,11 +65,12 @@ def _display_runs_table(runs: list[WorkflowRunSummary], name: str) -> None:
 
     for run in runs:
         run_id = run.workflowRunId[:8]
-        started = run.startedAt.strftime("%Y-%m-%d %H:%M:%S")
+        started = run.startedAt.strftime("%Y-%m-%d %H:%M:%S") if run.startedAt else "-"
         duration = _format_duration(run)
+        # Pad before styling: the style codes would otherwise count toward the column width.
         click.echo(
-            f"  {value(run_id):<{id_width}}  {secondary(run.status):<{status_width}}"
-            f"  {secondary(started):<20}  {secondary(duration)}"
+            f"  {value(f'{run_id:<{id_width}}')}  {secondary(f'{run.status:<{status_width}}')}"
+            f"  {secondary(f'{started:<20}')}  {secondary(duration)}"
         )
 
     click.echo()
@@ -74,7 +80,7 @@ def _display_runs_table(runs: list[WorkflowRunSummary], name: str) -> None:
 @click.option("--name", "-n", required=True, help="Workflow name")
 @click.option(
     "--status",
-    type=click.Choice(["RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT"], case_sensitive=False),
+    type=click.Choice(_STATUS_CHOICES, case_sensitive=False),
     help="Filter by status",
 )
 @click.option("--limit", default=20, type=int, help="Maximum runs to display (default: 20)")

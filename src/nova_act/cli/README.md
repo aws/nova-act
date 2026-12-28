@@ -222,7 +222,9 @@ print(f"Created workflow: {response['name']}")
 - **`update`** - Modify workflow configuration (source directory, entry point)
 - **`delete`** - Remove workflow from configuration
 
+
 **Note**: Use `deploy` command to rebuild and redeploy with updated code.
+
 
 
 ### Deployment Modes
@@ -406,6 +408,16 @@ act workflow run --name my-workflow --payload '{
 1. Include `AC_HANDLER_ENV` dictionary in your payload
 2. The AgentCore handler extracts these variables before running your workflow
 3. Variables are set in `os.environ` and available to your code
+
+**Blocked keys**: for safety the handler ignores payload entries that choose what code runs or where credentials
+and traffic go (compared case-insensitively): `ENTRY_POINT`, `NOVA_ACT_WORKFLOW_RUN_ID`, `NOVA_ACT_BROWSER_ARGS`,
+`NOVA_ACT_CHROME_CHANNEL`, `CHROME_PATH`, `PATH`, `HOME`, `TMPDIR`, `BASH_ENV`, `ENV`, `PROMPT_COMMAND`, `IFS`, `SHELLOPTS`, `BASHOPTS`, `BROWSER`, the CA bundle keys
+(`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`), libc and resolver keys (`GLIBC_TUNABLES`,
+`LOCPATH`, `NLSPATH`, `GCONV_PATH`, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`), any key starting with `AWS_`, `PYTHON`,
+`LD_`, `DYLD_`, `NODE_`, `PLAYWRIGHT_`, `OPENSSL_`, `MALLOC_`, `BOTO_`, `GRPC_` or `XDG_`, any key ending in `_PROXY`, and any
+key containing `_ENDPOINT_URL`. Set these at deploy time with `--env` instead. Other keys, including
+`NOVA_ACT_API_KEY`, are applied as before. Entries whose key or value is not a valid string are ignored too. Dropped key
+names (not values) are logged as a warning.
 
 **Benefits**:
 - Change configuration without redeploying your AgentCore Runtime

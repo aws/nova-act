@@ -86,7 +86,7 @@ class WorkflowRunSummary(BaseModel):
     workflowRunArn: str
     workflowRunId: str
     status: str
-    startedAt: datetime
+    startedAt: datetime | None = None  # None until the run starts
     endedAt: datetime | None = None
     traceLocation: str | None = None
 
